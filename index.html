@@ -181,62 +181,198 @@ function applyI18n(){
 try{ const saved=localStorage.getItem('binViewerLang'); if(saved&&I18N[saved]) lang=saved; }catch(e){}
 
 /* ============ 通用注入层：适配任意固件的内嵌页面 ============
-   三件事：① 拦截所有 fetch/XHR（不限 /api/ 前缀）返回 ok 数据；
-          ② 关闭免责声明/首次配置遮罩（保留按钮可点）；
-          ③ 通用导航兜底，兼容多种 DOM 结构。                    */
+   ① 拦截 fetch/XHR（不限 /api/ 前缀）：GET 读状态，POST 改状态并把新状态回传页面；
+  ② 按接口补齐 supported/enabled 等强类型字段，避免开关被禁用或点击后弹回；
+  ③ 关闭免责声明/首次配置遮罩，兜底导航与 checkbox 状态同步；
+  ④ 只在载入初期填充占位文本，不覆盖用户操作后的渲染结果。        */
 const WEB_API_SHIM = `<script>
 (function(){
- /* ---------- 1. 通用模拟数据 ---------- */
+ /* ---------- 1. 状态化模拟数据 ----------
+    关键：GET 返回当前状态；POST 修改状态并把“修改后的同一份状态”返回给页面。
+    3.35.x 页面的开关在 POST 后直接用响应 JSON 重新渲染，只回 {ok:true} 会让
+    开关立刻弹回原位；缺少 supported/enabled 等强类型字段还会让控件被 disabled。 */
  var VER='v3.35.2';
- var B={ok:true,success:true,connected:true,online:true,ready:true,active:true,running:true,
-  configured:true,completed:true,choice:'later',wifi_connected:true,
-  setupMode:false,nvsError:false,enabled:false,blocked:false,
-  state:'OK',status:'OK',mode:'manual',version:VER,firmware:'P4-CAN Universal '+VER,
-  ssid:'P4-CAN-Universal',ip:'192.168.4.1',passwordIsDefault:false,reconnecting:false,
-  rebootRequired:false,canStopped:false,nagSupported:false,migrationNotice:false,
-  vehicle:'MODEL_Y_JUNIPER',profile:'MODEL_Y_JUNIPER',apState:'STANDBY',
-  uptime:3600,heap:120000,freeHeap:80000,temperature:42,rssi:-48,
-  known:true,connected:true,userDisabled:false,tempValid:1,tempLevel:0,
-  chipTempCx10:425,healthModelVersion:2,level:0,rawLevel:0,reasonText:'正常',rawReasonText:'正常',
-  message:'模拟数据 · 离线页面',error:'',value:0,count:0};
- var ARR=['saved','defaults','rows','entries','items','list','devices','errors','events','can',
-  'history','profiles','data','results','channels','pins','timings','stats','records','scenes',
-  'drivers','zones','presets','listen','plugins'];
- function data(url){
-  var d={},k; for(k in B) d[k]=B[k];
-  ARR.forEach(function(x){ if(!(x in d)) d[x]=[]; });
+ var ST={
+  common:{enabled:false},
+  features:{s3xy:true,doorCancel:true,preheatSupported:true,pedalMapSupported:true,
+    apDriveProfileSupported:true,apDriveProfile:false,regen:10},
+  nag:{enabled:false,method:0,ignoreApState:false,pauseZero:false,modeHStopBehavior:0},
+  blink:{enabled:false,txMode:0},
+  summon:{tlssc:false,highwayGate:false,noaBlock:false},
+  preheat:{enabled:false,targetC:20},
+  driverMonitoring:{enabled:false},
+  isa:{enabled:false},
+  continuousAp:{enabled:false,method:1},
+  country:{countryMode:0,mapMode:0},
+  s3xy:{bluetoothEnabled:true,autoEnabled:true},
+  r79:{enabled:false,hw3Enabled:false,bit18Mode:0,apControlEnabled:false},
+  ulc:{enabled:false},
+  vision:{requestDisabled:false,bus:0},
+  smartshift:{enabled:false},
+  fsd:{enabled:false,values:0,suspendDuringAp:false},
+  gpio:{}
+ };
+ function stateOf(n){return ST[n]||(ST[n]={});}
+ function params(url){
+  var p={},i=String(url||'').indexOf('?'); if(i<0)return p;
+  String(url).slice(i+1).split('&').forEach(function(kv){
+   if(!kv)return; var j=kv.indexOf('=');
+   var k=decodeURIComponent((j<0?kv:kv.slice(0,j)).replace(/\\+/g,' '));
+   var v=decodeURIComponent((j<0?'':kv.slice(j+1)).replace(/\\+/g,' '));
+   p[k]=v;
+  });
+  return p;
+ }
+ function bool(v,def){
+  if(v===undefined||v===null)return !!def;
+  if(typeof v==='boolean')return v;
+  var s=String(v).toLowerCase();
+  return s==='1'||s==='true'||s==='yes'||s==='on';
+ }
+ function number(v,def){var n=Number(v);return isFinite(n)?n:def;}
+ function integer(v,def){var n=Number(v);return Math.round(n)===n?n:def;}
+ function ns(url){
+  var s=String(url||'').toLowerCase();
+  if(s.indexOf('/fsd')>=0)return 'fsd';
+  if(s.indexOf('/blink')>=0)return 'blink';
+  if(s.indexOf('/driver-monitoring')>=0)return 'driverMonitoring';
+  if(s.indexOf('/isa-suppression')>=0)return 'isa';
+  if(s.indexOf('/continuous-ap')>=0)return 'continuousAp';
+  if(s.indexOf('/preheat')>=0)return 'preheat';
+  if(s.indexOf('/features')>=0)return 'features';
+  if(s.indexOf('/nag')>=0)return 'nag';
+  if(s.indexOf('/summon')>=0)return 'summon';
+  if(s.indexOf('/country')>=0)return 'country';
+  if(s.indexOf('/s3xy')>=0)return 's3xy';
+  if(s.indexOf('/r79')>=0)return 'r79';
+  if(s.indexOf('/ulc')>=0)return 'ulc';
+  if(s.indexOf('/vision-control')>=0)return 'vision';
+  if(s.indexOf('/smartshift')>=0)return 'smartshift';
+  if(s.indexOf('/can-gpio')>=0)return 'gpio';
+  return 'common';
+ }
+ function nsForId(id){
+  var s=String(id||'').toLowerCase();
+  if(s.indexOf('nag')>=0||s.indexOf('tsl9')>=0||s.indexOf('torqueright')>=0)return 'nag';
+  if(s.indexOf('blink')>=0)return 'blink';
+  if(s.indexOf('tlssc')>=0||s.indexOf('summon')>=0)return 'summon';
+  if(s.indexOf('preheat')>=0||s.indexOf('thermal')>=0)return 'preheat';
+  if(s.indexOf('driver')>=0)return 'driverMonitoring';
+  if(s.indexOf('vision')>=0)return 'vision';
+  if(s.indexOf('isa')>=0)return 'isa';
+  if(s.indexOf('continuous')>=0)return 'continuousAp';
+  if(s.indexOf('country')>=0||s.indexOf('mapmode')>=0)return 'country';
+  if(s.indexOf('s3xyfeature')>=0)return 'features';
+  if(s.indexOf('s3')>=0||s.indexOf('device')>=0)return 's3xy';
+  if(s.indexOf('r79')>=0)return 'r79';
+  if(s.indexOf('ulc')>=0||s.indexOf('alc')>=0||s.indexOf('lane')>=0)return 'ulc';
+  if(s.indexOf('smartshift')>=0||s.indexOf('autoshift')>=0)return 'smartshift';
+  if(s.indexOf('fsd')>=0)return 'fsd';
+  if(s.indexOf('apdrive')>=0||s.indexOf('doorcancel')>=0||s.indexOf('s3xyfeature')>=0)return 'features';
+  return 'common';
+ }
+ /* 写请求：把 query/body 参数合入状态，处理 /enable、/disable 等动作 */
+ function mutate(url,method,body){
+  var n=ns(url),st=stateOf(n),low=String(url||'').toLowerCase(),p=params(url),k;
+  if(body){
+   var text=typeof body==='string'?body:'';
+   try{var j=JSON.parse(text);if(j&&typeof j==='object')for(k in j)p[k]=j[k];}catch(e){}
+   if(text.indexOf('=')>=0&&text.charAt(0)!=='{'){
+    var q=params('?'+text); for(k in q)p[k]=q[k];
+   }
+  }
+  for(k in p){
+   if(k==='m'&&n==='nag')st.method=integer(p[k],st.method);
+   else if(k==='enabled')st.enabled=bool(p[k],st.enabled);
+   else st[k]=p[k];
+  }
+  if(low.indexOf('/disable')>=0)st.enabled=false;
+  else if(low.indexOf('/enable')>=0)st.enabled=true;
+  if(low.indexOf('tlssc-disable')>=0)ST.summon.tlssc=false;
+  else if(low.indexOf('tlssc-enable')>=0)ST.summon.tlssc=true;
+  if(n==='summon'&&low.indexOf('highway')>=0)ST.summon.highwayGate=bool(p.enabled,ST.summon.highwayGate);
+  if(n==='summon'&&low.indexOf('noa-block')>=0)ST.summon.noaBlock=bool(p.enabled,ST.summon.noaBlock);
+  if(n==='features'){
+   if(low.indexOf('/s3xy')>=0)ST.features.s3xy=bool(p.enabled,ST.features.s3xy);
+   if(low.indexOf('/door-cancel')>=0)ST.features.doorCancel=bool(p.enabled,ST.features.doorCancel);
+   if(low.indexOf('/ap-drive-profile')>=0){
+    ST.features.apDriveProfile=bool(p.enabled,ST.features.apDriveProfile);
+    if(p.regen!==undefined)ST.features.regen=number(p.regen,10);
+   }
+  }
+  if(n==='nag'&&low.indexOf('/reset')>=0){
+   ST.nag={enabled:false,method:0,ignoreApState:false,pauseZero:false,modeHStopBehavior:0};
+  }
+  if(n==='r79'){
+   if(p.hw3Enabled!==undefined)ST.r79.hw3Enabled=bool(p.hw3Enabled,false);
+   if(p.bit18Mode!==undefined)ST.r79.bit18Mode=integer(p.bit18Mode,0);
+   if(low.indexOf('/ap-control')>=0)ST.r79.apControlEnabled=bool(p.enabled,ST.r79.apControlEnabled);
+  }
+  if(n==='vision'){
+   if(p.disabled!==undefined)ST.vision.requestDisabled=bool(p.disabled,false);
+   if(p.bus!==undefined)ST.vision.bus=integer(p.bus,0);
+  }
+  if(n==='s3xy'){
+   if(low.indexOf('/device/auto')>=0)ST.s3xy.autoEnabled=bool(p.enabled,ST.s3xy.autoEnabled);
+   if(p.enabled!==undefined&&low.indexOf('bluetooth')>=0)ST.s3xy.bluetoothEnabled=bool(p.enabled,true);
+  }
+  if(n==='preheat'&&p.targetC!==undefined)ST.preheat.targetC=number(p.targetC,20);
+  if(n==='ulc'){
+   if(p.confirm!==undefined)ST.ulc.confirm=bool(p.confirm,false);
+   if(p.enabled!==undefined)ST.ulc.enabled=bool(p.enabled,false);
+   if(p.alcOff!==undefined)ST.ulc.alcOff=bool(p.alcOff,false);
+   if(p.ulcOff!==undefined)ST.ulc.ulcOff=bool(p.ulcOff,false);
+   if(p.timing!==undefined)ST.ulc.timing=bool(p.timing,false);
+  }
+  if(n==='smartshift'){
+   // 页面用 !!config[key] 判断复选框，字符串 '0' 会被误判为 true，统一转成正确类型
+   for(var sk in p){
+    if(sk==='enabled')continue;
+    var sl=sk.toLowerCase();
+    st[sk]=(sl.indexOf('seatbelt')>=0||sl.indexOf('fallback')>=0||
+      sl.indexOf('steering')>=0||sl.indexOf('enabled')>=0)?bool(p[sk],false):number(p[sk],0);
+   }
+  }
+  return data(url);
+ }
+ function buildData(url){
+  var raw=String(url||'').split('?')[0],n=ns(url),st=stateOf(n);
+  var d={ok:true,success:true,connected:true,online:true,ready:true,active:true,running:true,
+    configured:true,completed:true,choice:'later',wifi_connected:true,
+    setupMode:false,nvsError:false,blocked:false,state:'OK',version:VER,
+    firmware:'P4-CAN Universal '+VER,ssid:'P4-CAN-Universal',ip:'192.168.4.1',
+    passwordIsDefault:false,reconnecting:false,rebootRequired:false,canStopped:false,
+    nagSupported:true,migrationNotice:false,vehicle:'MODEL_Y_JUNIPER',
+    profile:'MODEL_Y_JUNIPER',apState:'STANDBY',uptime:3600,heap:120000,
+    freeHeap:80000,temperature:42,rssi:-48,known:true,userDisabled:false,
+    tempValid:1,tempLevel:0,chipTempCx10:425,healthModelVersion:2,level:0,rawLevel:0,
+    reasonText:'正常',rawReasonText:'正常',message:'模拟数据 · 离线页面',error:'',value:0,count:0,
+    enabled:!!st.enabled,supported:true,mode:'manual'};
+  ['saved','defaults','rows','entries','items','list','devices','errors','events','can',
+   'history','profiles','data','results','channels','pins','timings','stats','records','scenes',
+   'drivers','zones','presets','listen','plugins'].forEach(function(x){if(!(x in d))d[x]=[];});
   d.system={ok:true,version:VER,uptime:3600,freeHeap:80000,heap:120000,
-    device:'ESP32-P4',chip:'ESP32-P4',build:'v3.35.2',state:'OK'};
-  d.status=Object.assign({},d);           // 兼容读 status.ok / status.xxx
-  d.wifi={ok:true,ssid:B.ssid,ip:B.ip,connected:true,connecting:false,enabled:true,
+    device:'ESP32-P4',chip:'ESP32-P4',build:VER,state:'OK'};
+  d.wifi={ok:true,ssid:d.ssid,ip:d.ip,connected:true,connecting:false,enabled:true,
     rssi:-48,passwordIsDefault:false,scanState:'idle'};
   d.ota={ok:true,state:'idle',progress:0,version:VER,versionCurrent:VER,updating:false,busy:false};
   d.profile={ok:true,status:'ready',selected:'default',configured:true,active:'default'};
-  d.gpio={ok:true,saved:[],defaults:[],pins:[]};
   d.can={ok:true,connected:true,state:'OK',known:true};
-  // 健康/温度/CAN 真实字段（该固件 /health 接口使用）
   d.can0=d.can1=d.can2={ok:true,known:true,connected:true,userDisabled:false,state:'OK',enabled:true};
-  d.health={
-    ok:true,healthModelVersion:2,tempValid:1,tempLevel:0,chipTempCx10:425,
+  d.health={ok:true,healthModelVersion:2,tempValid:1,tempLevel:0,chipTempCx10:425,
     level:0,rawLevel:0,reasonText:'正常',rawReasonText:'正常',pendingMs:0,
-    can0:d.can0,can1:d.can1,can2:d.can2
-  };
-  d.system_status=d.status;
+    can0:d.can0,can1:d.can1,can2:d.can2};
   d.runtime_status={ok:true,runtimeAllowed:true,uptime:3600,freeHeap:80000,heap:120000};
-  // 让所有 CAN 诊断页也有“运行中”的 TWAI 数据
   d.can_diag={ok:true,buses:[0,1,2].map(function(i){return {
     controller:i,available:true,running:true,userDisabled:false,busOff:false,recovering:false,
     txErrorPassive:false,listenOnly:false,nominalBitrate:500000,
-    rxCount:1200+i*100,txCount:300+i*50,
-    rxRate:35+Math.floor(Math.random()*10),txRate:8+Math.floor(Math.random()*5),
+    rxCount:1200+i*100,txCount:300+i*50,rxRate:35+i,txRate:8+i,
     rxQueueDepth:1,txQueueDepth:0,rxQueueMaxDepth:3,txQueueMaxDepth:2,
     criticalRxQueueDepth:0,realtimeRxQueueDepth:1,controlRxQueueDepth:0,
     criticalRxMissedCount:0,realtimeRxMissedCount:0,realtimeRxStaleDropCount:0,
-    controlRxMissedCount:0,controlRxStaleDropCount:0,
-    rxQueueDropCount:0,txQueueDropCount:0,rxQueueMaxDepth:3,txQueueMaxDepth:2,
-    hwFilterCount:0,softwareFilterCount:0,softwareFilterIds:[],
-    lastRxAgeMs:5,lastTxAgeMs:20,txFailIds:[],errorEvents:[],txErrorCount:0,rxErrorCount:0
-  }})};
+    controlRxMissedCount:0,controlRxStaleDropCount:0,rxQueueDropCount:0,txQueueDropCount:0,
+    hwFilterCount:0,softwareFilterCount:0,softwareFilterIds:[],lastRxAgeMs:5,lastTxAgeMs:20,
+    txFailIds:[],errorEvents:[],txErrorCount:0,rxErrorCount:0};})};
   d.onboarding={ok:true,completed:true,visible:false,done:true,step:''};
   d.management={ok:true,revision:1,locked:false,pending:false,reason:'none',state:'unlocked',
     targetVersion:'',targetCommit:'',known:true,version:VER};
@@ -244,140 +380,307 @@ const WEB_API_SHIM = `<script>
   d.gateway={ok:true,connected:true,online:true};
   d.cloud={ok:true,connected:true,online:true,enabled:false,state:'idle'};
   d.runtime={ok:true,uptime:3600,heap:120000,freeHeap:80000};
-  // 让按路径取子对象的页面也能拿到合法结构（用 split/join 避免模板字符串里的正则转义问题）
-  var raw=String(url||'').split('?')[0];
-  var seg=raw.split('/').join('_'); if(seg&&seg.charAt(0)==='_')seg=seg.slice(1);
-  // 按接口路径给顶层字段：页面直接读 j.can0 / j.chipTempCx10 等
+
+  var f=ST.features;
+  Object.assign(d,{s3xy:!!f.s3xy,doorCancel:!!f.doorCancel,
+    preheatSupported:!!f.preheatSupported,pedalMapSupported:!!f.pedalMapSupported,
+    apDriveProfileSupported:!!f.apDriveProfileSupported,apDriveProfile:!!f.apDriveProfile,
+    apDriveProfileRegenRaw:integer(f.regen,10),
+    fsdAutoStartEnabled:true,canCommsEnabled:true,canBusEnabled:true,
+    can0TxEnabled:true,can1TxEnabled:true,can2TxEnabled:true});
+  if(n==='features')return d;
+
+  if(n==='fsd'){
+   var fsd=ST.fsd;
+   Object.assign(d,{enabled:!!fsd.enabled,values:integer(fsd.values,0),
+     suspendDuringAp:bool(fsd.suspendDuringAp,false),apBlocked:false,
+     fsdAutoStartEnabled:!!fsd.enabled});
+   return d;
+  }
+
+  var g=ST.nag;
+  Object.assign(d,{enabled:!!g.enabled,method:integer(g.method,0),
+    ignoreApState:!!g.ignoreApState,pauseZero:!!g.pauseZero,
+    modeHStopBehavior:integer(g.modeHStopBehavior,0),
+    tsl9Sequence:integer(g.tsl9Sequence,0),tsl9Window:integer(g.tsl9Window,0),
+    tsl9InputMode:integer(g.tsl9InputMode,0),tsl9LegacyRoute:integer(g.tsl9LegacyRoute,0),
+    tsl9LegacyRouteSelectable:true,torqueRightScrollEnabled:false,
+    torqueRightScrollIntervalSeconds:30,torqueRightScrollPattern:1,
+    tsl9RightPeriodicEnabled:false,tsl9RightPeriodicIntervalSeconds:30,
+    torque:1.25,apActive:true,canAState:1,handsOnState:0,
+    stoppedGate:false,stopCarrierActive:false,tsl9TxOk:32,tsl9TxFail:0});
+  if(n==='nag')return d;
+
+  var b=ST.blink;
+  Object.assign(d,{enabled:!!b.enabled,txMode:integer(b.txMode,0),
+    cancelPaused:false,displayState:6,displayStateValid:true,
+    txActiveSource:'NONE',txLastSource:'NONE',txLastResult:'NONE',
+    txRequests:0,txBlocked:0,txOk:128,txFail:0,
+    dasState:0,dasStateValid:true,noaSessionStateName:'INACTIVE',
+    noaStabilized:false,noaRawActive:false,noaActive:false,
+    noaStabilizationRemainingMs:0,noaStabilizationSeconds:2});
+  if(n==='blink')return d;
+
+  var su=ST.summon;
+  Object.assign(d,{tlssc:!!su.tlssc,tlsscHighwayGate:!!su.highwayGate,
+    highwayGate:!!su.highwayGate,tlsscNoaBlock:!!su.noaBlock,noaBlock:!!su.noaBlock,
+    bluetoothEnabled:true,pairedCount:3,connectedCount:3});
+  if(n==='summon')return d;
+
+  var ph=ST.preheat;
+  Object.assign(d,{enabled:!!ph.enabled,active:false,batteryWarm:false,targetReached:false,
+    targetC:number(ph.targetC,20),txOk:0,txFail:0,packSeen:true,bmsSeen:true,
+    packTempMinC:18,packTempMaxC:22,packTempAvgC:20,bmsPreconditionAllowed:true,
+    bmsHeatingWorthwhile:false,heatingActive:false,tripId:'0x347',evalAgeMs:0,
+    autoOffReason:'',blocked:false,blockedReason:'',
+    ptAmbientSeen:true,evalAgeMs:0,lastEvalAgeMs:0});
+  if(n==='preheat')return d;
+
+  if(n==='driverMonitoring'||n==='isa'){
+   d.enabled=!!stateOf(n).enabled; d.supported=true; return d;
+  }
+
+  if(n==='continuousAp'){
+   var ca=ST.continuousAp,en=!!ca.enabled;
+   Object.assign(d,{enabled:en,supported:true,method:integer(ca.method,1),
+    stalkSupported:true,scrollSingleSupported:true,scrollDoubleSupported:true,
+    effectiveEnabled:en,state:en?'READY':'Disabled',signalReadiness:'Available',
+    cleanupUnconfirmed:false,lastCancelReason:'None',attempts:0,txOk:0,txFail:0});
+   return d;
+  }
+
+  if(n==='country'){
+   var co=ST.country;
+   Object.assign(d,{countrySupported:true,countryMode:integer(co.countryMode,0),
+    mapMode:integer(co.mapMode,0),gateAllowed:true,countryGateOpen:true,
+    countryRx238:128,countryRx7ffA:64,countryRx7ffB:32,countryBlocked:0,
+    countryTxOk:12,countryTxFail:0,countryLastBus:1,countryLastId:568,
+    countryLastPage:0,countryLastValid:true,countryLastResult:'OK',
+    countryLastRaw:'00 00',countryLastAgeMs:40,r79StockValid:true});
+   return d;
+  }
+
+  if(n==='s3xy'){
+   var s3=ST.s3xy,bt=!!s3.bluetoothEnabled;
+   d.bluetoothEnabled=bt;d.bleInitialized=true;d.autoEnabled=!!s3.autoEnabled;
+   d.diagnosticsEnabled=true;d.maxDevices=3;d.connectedCount=3;d.pairedCount=3;
+   d.devices=[1,2,3].map(function(i){return {id:'SIM-'+i,name:'S3XY 按键 '+i,
+    connected:true,autoConnect:!!s3.autoEnabled,secure:true,notifyCount:12,
+    shortAction:'SCENE '+i,doubleAction:'DEFROST',longAction:'SENTRY',
+    secureAction:'LOCK'};});
+   return d;
+  }
+
+  if(n==='r79'){
+   var r=ST.r79;
+   Object.assign(d,{enabled:!!r.enabled,hw3Enabled:!!r.hw3Enabled,
+    bit18Mode:integer(r.bit18Mode,0),apControlEnabled:!!r.apControlEnabled,
+    apControlMode:integer(r.apControlMode,1),
+    apControlDelaySeconds:integer(r.delaySeconds,4),
+    allowManualDriving:r.allowManualDriving!==undefined?bool(r.allowManualDriving,true):true,
+    mode1Reinject:r.mode1Reinject!==undefined?bool(r.mode1Reinject,false):false,
+    txState:'ACTIVE',txReason:'AUTOPILOT',txOk:128,txFail:0,
+    lastTxValid:true,lastTxAgeMs:340,gearName:'D'});
+   return d;
+  }
+
+  if(n==='ulc'||n==='vision'||n==='smartshift'){
+   var u=stateOf(n);
+   Object.assign(d,{enabled:!!u.enabled,requestDisabled:!!u.requestDisabled,
+    supported:true,busSupported:true,bodySupported:true,busSelectorVisible:true,
+    stockBit:integer(u.stockBit,1),stockValid:true,gateOpen:true,
+    bus:integer(u.bus,0),rxCount:120,rxAgeMs:35,txOk:24,txFail:0,
+    confirm:u.confirm!==undefined?bool(u.confirm,false):false,
+    alcOff:u.alcOff!==undefined?bool(u.alcOff,false):false,
+    ulcOff:u.ulcOff!==undefined?bool(u.ulcOff,false):false,
+    timing:u.timing!==undefined?bool(u.timing,false):false,
+    noaStabilizationSeconds:2,noaStabilizationRemainingMs:0,gateBlocked:false,
+    displayState:6,displayStateValid:true});
+   if(n==='smartshift'){
+    d.profileSupported=true;d.executionEnabled=!!u.enabled;
+    d.config=Object.assign({},u);delete d.config.enabled;
+   }
+   return d;
+  }
+
+  if(n==='gpio'){
+   var used=[6,14,15,16,17,18,19,24,25,54],allowed=[],i;
+   for(i=0;i<55;i++)if(used.indexOf(i)<0)allowed.push(i);
+   var map=[{tx:1,rx:2},{tx:3,rx:4},{tx:5,rx:7}];
+   Object.assign(d,{valid:true,rebootRequired:false,canStopped:false,error:'',
+    allowedPins:allowed,defaults:map,saved:map,active:map,gpio:{saved:map,defaults:map,pins:[]}});
+   return d;
+  }
+
   if(raw.indexOf('/health')>=0){
-    d.healthModelVersion=2;d.tempValid=1;d.tempLevel=0;d.chipTempCx10=425;
-    d.level=0;d.rawLevel=0;d.reasonText='正常';d.rawReasonText='正常';
-    d.can0=d.can1=d.can2=d.health.can0;
+   d.healthModelVersion=2;d.tempValid=1;d.tempLevel=0;d.chipTempCx10=425;
+   d.level=0;d.rawLevel=0;d.reasonText='正常';d.rawReasonText='正常';
+   d.can0=d.can1=d.can2=d.health.can0;
   }
-  if(raw.indexOf('/system_status')>=0){d.health=d.health;d.device={chipModel:'ESP32-P4',chipRevision:'1.3',boardProfile:'P4-CAN Universal',firmwareVersion:VER,appElfSha256:'a1b2c3d4e5f60718293a4b5c6d7e8f90',bootSessionId:'SIM-0001'};}
-  if(raw.indexOf('/can_diag')>=0) d.can_diag=d.can_diag;
-  if(raw.indexOf('/config')>=0){d.fsdAutoStartEnabled=true;d.canCommsEnabled=true;d.canBusEnabled=true;d.can0TxEnabled=true;d.can1TxEnabled=true;d.can2TxEnabled=true;}
-  // 旧版 P4-CAN 固件：/api/snapshot?groups=home-fast 提供 CAN1/2/3 + AP 展示
+  if(raw.indexOf('/system_status')>=0)d.device={chipModel:'ESP32-P4',chipRevision:'1.3',
+    boardProfile:'P4-CAN Universal',firmwareVersion:VER,
+    appElfSha256:'a1b2c3d4e5f60718293a4b5c6d7e8f90',bootSessionId:'SIM-0001'};
   if(raw.indexOf('/api/snapshot')>=0){
-    var canTraffic={};
-    for(var ci=1;ci<=3;ci++) canTraffic['can'+ci]={};
-    for(var ci=1;ci<=3;ci++){
-      canTraffic['can'+ci+'State']=1;           // RUNNING (0 STOPPED / 1 RUNNING / 2 BUS OFF)
-      canTraffic['can'+ci+'Ready']=true;
-      canTraffic['can'+ci+'TrafficSeen']=true;
-      canTraffic['can'+ci+'TrafficOnline']=true;
-      canTraffic['can'+ci+'TrafficAgeMs']=20+ci*7;
-    }
-    var r79={txState:'ACTIVE',txReason:'AUTOPILOT',txOk:128,txFail:0,
-      lastTxValid:true,lastTxAgeMs:340,gearName:'D'};
-    d.fast={
-      nag:{torque:1.25,apActive:true,canAState:1,handsOnState:0,stoppedGate:false,stopCarrierActive:false},
-      blink:{displayState:6,displayStateValid:true,enabled:true,cancelPaused:false},
-      cantraffic:canTraffic,
-      r79:r79,
-      summon:{tlssc:true}
-    };
-    d.slow={
-      blink:{displayState:6,displayStateValid:true,enabled:true,cancelPaused:false},
-      summon:{tlssc:true},
-      s3xy:{bluetoothEnabled:true,pairedCount:3,connectedCount:3},
-      r79:r79,
-      lab3f8:{alcMode:2}
-    };
+   var canTraffic={},ci;
+   for(ci=1;ci<=3;ci++){
+    canTraffic['can'+ci]={};canTraffic['can'+ci+'State']=1;
+    canTraffic['can'+ci+'Ready']=true;canTraffic['can'+ci+'TrafficSeen']=true;
+    canTraffic['can'+ci+'TrafficOnline']=true;canTraffic['can'+ci+'TrafficAgeMs']=20+ci*7;
+   }
+   var r79snap={txState:'ACTIVE',txReason:'AUTOPILOT',txOk:128,txFail:0,
+    lastTxValid:true,lastTxAgeMs:340,gearName:'D'};
+   var snapNag={ok:true,enabled:!!ST.nag.enabled,torque:1.25,apActive:true,
+     canAState:1,handsOnState:0,stoppedGate:false,stopCarrierActive:false};
+   var snapBlink={ok:true,displayState:6,displayStateValid:true,
+     enabled:!!ST.blink.enabled,cancelPaused:false};
+   var snapSummon={ok:true,tlssc:!!ST.summon.tlssc};
+   var snapS3={ok:true,bluetoothEnabled:true,pairedCount:3,connectedCount:3};
+   d.fast={nag:snapNag,blink:snapBlink,cantraffic:canTraffic,r79:r79snap,summon:snapSummon};
+   d.slow={blink:snapBlink,summon:snapSummon,s3xy:snapS3,r79:r79snap,lab3f8:{alcMode:2}};
   }
-  if(seg&&!d[seg]) d[seg]={ok:true,enabled:false,state:'idle',version:VER,values:{},config:{}};
+  var seg=raw.split('/').join('_'); if(seg&&seg.charAt(0)==='_')seg=seg.slice(1);
+  if(seg&&!d[seg])d[seg]={ok:true,enabled:!!st.enabled,state:'idle',version:VER,values:{},config:{}};
+  return d;
+ }
+ // 所有分支统一补齐 status / system_status，页面读 j.status.ok 不会再报错
+ function data(url){
+  var d=buildData(url);
+  d.status=Object.assign({},d);
+  d.system_status=d.status;
   return d;
  }
  function resp(body,status){
   return Promise.resolve(new Response(typeof body==='string'?body:JSON.stringify(body),
    {status:status||200,headers:{'Content-Type':'application/json'}}));
  }
- function isPost(o){
-  var m=(o&&o.method)?o.method:(o&&String(o).indexOf('POST')>=0?'POST':'GET');
-  return String(m).toUpperCase()==='POST';
- }
+ function isWrite(m){var s=String(m||'GET').toUpperCase();return s!=='GET'&&s!=='HEAD'&&s!=='OPTIONS';}
  var _fetch=window.fetch.bind(window);
  window.fetch=function(url,opt){
-  var u=String((url&&url.url)?url.url:(url||''));
-  // 放行非本机绝对地址与外部资源（用字符串判断，避免模板字符串里的正则转义问题）
+  var req=(url&&url.url)?url:null;
+  var u=String(req?req.url:(url||''));
+  var method=(opt&&opt.method)||(req&&req.method)||'GET';
   var low=u.toLowerCase();
-  if(low.indexOf('data:')===0||low.indexOf('blob:')===0||low.indexOf('about:')===0) return _fetch(url,opt);
-  // 绝对 URL 只有指向本机/局域网才模拟，其余放行
+  if(low.indexOf('data:')===0||low.indexOf('blob:')===0||low.indexOf('about:')===0)return _fetch(url,opt);
   if(low.indexOf('http')===0){
    var local=low.indexOf('192.168')>=0||low.indexOf('127.0.0.1')>=0||
      low.indexOf('localhost')>=0||low.indexOf('10.')>=0;
-   if(!local) return _fetch(url,opt);
+   if(!local)return _fetch(url,opt);
   }
-  if(isPost(opt)) return resp({ok:true,success:true,rebootRequired:false,blocked:false,error:''});
+  if(isWrite(method)){
+   var body=mutate(u,method,opt&&opt.body);
+   body.ok=true;body.success=true;
+   return resp(body);
+  }
   return resp(data(u));
  };
  try{
   window.XMLHttpRequest=function(){
-   var self=this; this.readyState=0;this.status=200;this.statusText='OK';
-   this.responseText='';this.response='';this.onreadystatechange=null;this.onload=null;
-   this.open=function(m,u){self._m=m;self._u=u;self.readyState=1;};
+   var self=this,listeners={};
+   this.readyState=0;this.status=200;this.statusText='OK';
+   this.responseText='';this.response=null;this.responseURL='';this.responseType='';
+   this.upload={};this.withCredentials=false;
+   this.onreadystatechange=null;this.onload=null;this.onloadend=null;
+   this.onerror=null;this.onabort=null;this.ontimeout=null;
+   function fire(name){
+    var h=self['on'+name];
+    if(typeof h==='function'){try{h.call(self,{target:self})}catch(e){}}
+    (listeners[name]||[]).forEach(function(f){try{f.call(self,{target:self})}catch(e){}});
+   }
+   this.addEventListener=function(t,f){(listeners[t]=listeners[t]||[]).push(f);};
+   this.removeEventListener=function(t,f){var a=listeners[t]||[],i=a.indexOf(f);if(i>=0)a.splice(i,1);};
+   this.open=function(m,u){self._m=m;self._u=String(u||'');self.responseURL=self._u;self.readyState=1;fire('readystatechange');};
    this.setRequestHeader=function(){};
-   this.send=function(){
-    var body=isPost({method:self._m})?{ok:true,success:true,rebootRequired:false,blocked:false,error:''}:data(self._u);
-    self.responseText=JSON.stringify(body);self.response=self.responseText;self.readyState=4;
-    setTimeout(function(){ if(self.onreadystatechange)self.onreadystatechange(); if(self.onload)self.onload(); },0);
+   this.getResponseHeader=function(n){return String(n).toLowerCase()==='content-type'?'application/json':null;};
+   this.getAllResponseHeaders=function(){return 'content-type: application/json';};
+   this.overrideMimeType=function(){};
+   this.send=function(body){
+    var result=isWrite(self._m)?mutate(self._u,self._m,body):data(self._u);
+    result.ok=true;result.success=true;
+    self.responseText=JSON.stringify(result);
+    self.response=self.responseType==='json'?result:self.responseText;
+    self.status=200;self.statusText='OK';self.readyState=4;
+    setTimeout(function(){fire('readystatechange');fire('load');fire('loadend');},0);
    };
-   this.abort=function(){};
+   this.abort=function(){fire('abort');};
   };
  }catch(e){}
 
  /* ---------- 2. 关闭免责声明 / 首次配置遮罩（按钮仍可点） ---------- */
+ function hideOverlay(e){
+  e.classList.add('hidden','tuUiHidden');
+  try{e.style.setProperty('display','none','important');}catch(err){}
+  if(e.hasAttribute('open')&&typeof e.close==='function'){try{e.close()}catch(err){}}
+ }
  function closeOverlays(){
-  // 2a. 优先调用页面自带的关闭函数
+  // 优先调用页面自带的关闭函数
   ['closeLegalNotice','dismissLegalNotice','closeDisclaimer','acceptLegal','acknowledgeNotice'].forEach(function(fn){
-   if(typeof window[fn]==='function'){ try{window[fn]()}catch(e){} }
+   if(typeof window[fn]==='function'){try{window[fn]()}catch(e){}}
   });
-  // 2b. 直接给常见遮罩加 hidden（保留 DOM，用户需要时仍可交互）
   var ids=['legalNotice','legalBackdrop','disclaimer','setupScreen','onboardingOverlay','firstRunModal','onboardingDialog'];
-  ids.forEach(function(id){var e=document.getElementById(id);if(e){e.classList.add('hidden');if(typeof e.close==='function'&&e.open){try{e.close()}catch(err){}}}});
+  ids.forEach(function(id){var e=document.getElementById(id);if(e)hideOverlay(e);});
   var sels=['.legalBackdrop','.legal-overlay','.disclaimer','.first-run','[role="dialog"].modal'];
-  sels.forEach(function(sel){ document.querySelectorAll(sel).forEach(function(e){e.classList.add('hidden')}); });
+  sels.forEach(function(sel){document.querySelectorAll(sel).forEach(hideOverlay);});
  }
 
- /* ---------- 3. 通用导航兜底 ---------- */
+ /* ---------- 3. 通用导航兜底（只处理带明确属性的按钮，不误隐藏页面） ---------- */
  function pageName(b){
-  return b.getAttribute('data-page-target')||b.getAttribute('data-page')||
-    b.getAttribute('data-tab')||b.getAttribute('data-view')||
-    (b.id?b.id.replace(/^(nav|tab|btn|go)[-_]?/i,'').toLowerCase():'')||'';
- }
- function isNav(b){
-  if(b.matches&&b.matches('.navbtn,.bottomNav button,[data-page-target],[data-nav],[data-tab],nav button'))return true;
-  var n=pageName(b); return !!n && /page|tab|nav|bottom|menu/i.test(b.className||'');
+  return b.getAttribute('data-page-target')||b.getAttribute('data-app-page')||
+    b.getAttribute('data-tab')||b.getAttribute('data-view')||b.getAttribute('data-nav')||'';
  }
  function switchPage(name,b){
+  if(!name)return;
   var tried=false;
-  // 页面自带函数优先
   var fns=['setAppPage','showPage','switchPage','navigateTo','openPage','setPage'];
-  for(var i=0;i<fns.length;i++){ if(typeof window[fns[i]]==='function'){try{window[fns[i]](name);tried=true;break}catch(e){}} }
+  for(var i=0;i<fns.length;i++){if(typeof window[fns[i]]==='function'){try{window[fns[i]](name);tried=true;break}catch(e){}}}
   if(!tried){
-   document.querySelectorAll('[data-app-page],[data-page],.appPage,.page').forEach(function(p){
+   document.querySelectorAll('[data-app-page],[data-page]').forEach(function(p){
     var pn=p.getAttribute('data-app-page')||p.getAttribute('data-page');
-    if(pn) p.classList.toggle('hidden',pn!==name);
+    if(pn)p.classList.toggle('hidden',pn!==name);
    });
   }
-  // 高亮同类导航按钮
-  document.querySelectorAll('.navbtn,[data-page-target],[data-nav],[data-tab],nav button').forEach(function(x){
+  document.querySelectorAll('[data-page-target],[data-nav],[data-tab]').forEach(function(x){
    x.classList.toggle('active',x===b);
   });
   try{window.scrollTo(0,0)}catch(e){}
  }
  function bindNav(){
-  document.querySelectorAll('.navbtn,[data-page-target],[data-nav],[data-tab],.bottomNav button,nav button').forEach(function(b){
+  document.querySelectorAll('[data-page-target],[data-app-page],[data-nav],[data-tab]').forEach(function(b){
    b.style.pointerEvents='auto';
-   if(b.__simBound)return; b.__simBound=true;
-   b.addEventListener('click',function(){
-    var name=pageName(b); if(!name)return;
-    switchPage(name,b);
-   },true);
+   if(b.__simBound)return;b.__simBound=true;
+   b.addEventListener('click',function(){var name=pageName(b);if(name)switchPage(name,b);},true);
   });
  }
 
- /* ---------- 4. 连接状态保活 + 强制填充“读取中”字段 ---------- */
- function setText(id,value){var e=document.getElementById(id);if(e)e.textContent=value;}
+ /* ---------- 4. 开关状态同步 + 占位字段填充 ---------- */
+ var started=Date.now(),masterInit=false;
+ function baseId(id){return String(id||'').replace(/Toggle$/i,'').replace(/[0-9]+$/,'');}
+ function syncSiblingToggles(id,checked){
+  if(!id)return;var base=baseId(id);
+  document.querySelectorAll('input[type=checkbox]').forEach(function(e){
+   if(e.id&&e.id!==id&&baseId(e.id)===base)e.checked=checked;
+  });
+ }
+ // 页面自己的 onchange 在冒泡阶段执行；这里只在捕获阶段记录状态，不打断它
+ document.addEventListener('change',function(ev){
+  var el=ev.target;
+  if(!el||el.tagName!=='INPUT'||el.type!=='checkbox'||!el.id)return;
+  var st=stateOf(nsForId(el.id)),key=baseId(el.id).toLowerCase();
+  st[key]=el.checked;
+  if(/master/i.test(el.id))st.enabled=el.checked;
+  syncSiblingToggles(el.id,el.checked);
+ },true);
+ // 兜底：页面因校验失败而留下的 disabled 开关，离线演示时应可点
+ function enableToggles(){
+  document.querySelectorAll('label.toggle input[type=checkbox][disabled]').forEach(function(e){e.disabled=false;});
+ }
+ function setText(id,value){
+  var e=document.getElementById(id);if(!e)return;
+  var s=String(e.textContent||'').trim();
+  var ph=!s||s.indexOf('读取中')>=0||s.indexOf('载入中')>=0||s.indexOf('加载中')>=0||
+    s.indexOf('正在载入')>=0||s.indexOf('正在连接')>=0||s.indexOf('Loading')>=0||
+    s==='—'||s==='-'||s.indexOf('...')>=0||s.indexOf('…')>=0;
+  if(ph)e.textContent=value;
+ }
  function setDot(id,level){
   var e=document.getElementById(id);if(!e)return;
   var cls=['level-blue','level-yellow','level-red'];
@@ -386,9 +689,14 @@ const WEB_API_SHIM = `<script>
  }
  function keepAlive(){
   document.querySelectorAll('[data-conn]').forEach(function(e){e.textContent='已连接';e.className='live ok';});
-  // 主开关默认打开（控制全部 CAN 功能发送）
+  // 主开关只初始化一次；之前每 800ms 强制打开会让用户根本关不掉
   var master=document.getElementById('canCommsEnabled');
-  if(master&&!master.checked){master.checked=true;master.dispatchEvent(new Event('change',{bubbles:true}));}
+  if(!masterInit&&master){
+   masterInit=true;
+   if(!master.checked){master.checked=true;master.dispatchEvent(new Event('change',{bubbles:true}));}
+  }
+  // 只在页面刚载入的几秒内填占位符，之后不再覆盖页面渲染结果
+  if(Date.now()-started>6000)return;
   // 概览：三项 CAN + 温度 + 运行时间 + 系统健康
   for(var i=0;i<3;i++){
    setDot('can'+i+'Dot',0);setText('can'+i+'Text','CAN'+i+' 已连接');
@@ -427,9 +735,10 @@ const WEB_API_SHIM = `<script>
   setText('wifiExternalState','已连接');setText('autoDiagLevel','正常');
  }
 
- function run(){ closeOverlays(); bindNav(); keepAlive(); }
+ function run(){closeOverlays();bindNav();keepAlive();}
  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();
  setTimeout(run,120);setTimeout(run,400);setTimeout(run,1200);
+ setTimeout(enableToggles,1500);
  setInterval(keepAlive,800);
  window.__SIMULATED_API__=true;
 })();
