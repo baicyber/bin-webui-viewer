@@ -184,7 +184,9 @@ try{ const saved=localStorage.getItem('binViewerLang'); if(saved&&I18N[saved]) l
    ① 拦截 fetch/XHR（不限 /api/ 前缀）：GET 读状态，POST 改状态并把新状态回传页面；
   ② 按接口补齐 supported/enabled 等强类型字段，避免开关被禁用或点击后弹回；
   ③ 关闭免责声明/首次配置遮罩，兜底导航与 checkbox 状态同步；
-  ④ 只在载入初期填充占位文本，不覆盖用户操作后的渲染结果。        */
+  ④ 只在载入初期填充占位文本，不覆盖用户操作后的渲染结果；
+  ⑤ 兼容 C6 新固件：profile 数字 ID + 能力标志、blinkA/lighting/service-mode/
+     pedalmap/smartshift/tlssc-nr/capture 等新增接口与字段。                */
 const WEB_API_SHIM = `<script>
 (function(){
  /* ---------- 1. 状态化模拟数据 ----------
@@ -210,7 +212,18 @@ const WEB_API_SHIM = `<script>
   vision:{requestDisabled:false,bus:0},
   smartshift:{enabled:false},
   fsd:{enabled:false,values:0,suspendDuringAp:false},
-  gpio:{}
+  gpio:{},
+  profile:{},
+  lighting:{apForcedHighBeam:false,strobeGesture:false,strobeActive:false,
+    hornFlash:false,reverseRearFog:false,dynamicBrakeMode:0,pilotMode:0},
+  service:{canEnter:true,chinaRestore:false},
+  pedalmap:{},
+  tlssnr:{},
+  capture:{},
+  research:{},
+  seat:{},
+  lab:{},
+  hprofile:{}
  };
  function stateOf(n){return ST[n]||(ST[n]={});}
  function params(url){
@@ -234,7 +247,18 @@ const WEB_API_SHIM = `<script>
  function ns(url){
   var s=String(url||'').toLowerCase();
   if(s.indexOf('/fsd')>=0)return 'fsd';
+  // C6 固件：blinkA 走 /api/blinkA/*，需与老版 /api/blink/* 归到同一状态
   if(s.indexOf('/blink')>=0)return 'blink';
+  if(s.indexOf('/lighting')>=0)return 'lighting';
+  if(s.indexOf('/service-mode')>=0)return 'service';
+  if(s.indexOf('/pedalmap')>=0)return 'pedalmap';
+  if(s.indexOf('/tlssc-nr')>=0)return 'tlssnr';
+  if(s.indexOf('/researchcapture')>=0)return 'research';
+  if(s.indexOf('/capture')>=0)return 'capture';
+  if(s.indexOf('/seat')>=0)return 'seat';
+  if(s.indexOf('/lab/')>=0||s.indexOf('/auto-lane-change')>=0)return 'lab';
+  if(s.indexOf('/h-profile')>=0)return 'hprofile';
+  if(s.indexOf('/profile')>=0)return 'profile';
   if(s.indexOf('/driver-monitoring')>=0)return 'driverMonitoring';
   if(s.indexOf('/isa-suppression')>=0)return 'isa';
   if(s.indexOf('/continuous-ap')>=0)return 'continuousAp';
@@ -333,6 +357,27 @@ const WEB_API_SHIM = `<script>
       sl.indexOf('steering')>=0||sl.indexOf('enabled')>=0)?bool(p[sk],false):number(p[sk],0);
    }
   }
+  // C6 固件各开关写入：统一把 query 参数转成正确类型，保证 POST 回显能驱动开关
+  if(n==='lighting'){
+   for(var lk in p){
+    if(lk==='enabled')continue;
+    var ll=lk.toLowerCase();
+    ST.lighting[lk]=(ll.indexOf('mode')>=0)?integer(p[lk],0):bool(p[lk],false);
+   }
+  }
+  if(n==='service')ST.service.chinaRestore=bool(p.enabled,ST.service.chinaRestore);
+  if(n==='pedalmap'){
+   if(p.mode!==undefined)ST.pedalmap.mode=String(p.mode);
+  }
+  if(n==='seat'){
+   for(var sk2 in p)ST.seat[sk2]=bool(p[sk2],false);
+  }
+  if(n==='lab'){
+   for(var lk2 in p)ST.lab[lk2]=bool(p[lk2],false);
+  }
+  if(n==='hprofile'){
+   for(var hk in p)ST.hprofile[hk]=number(p[hk],0);
+  }
   return data(url);
  }
  function buildData(url){
@@ -343,7 +388,11 @@ const WEB_API_SHIM = `<script>
     firmware:'P4-CAN Universal '+VER,ssid:'P4-CAN-Universal',ip:'192.168.4.1',
     passwordIsDefault:false,reconnecting:false,rebootRequired:false,canStopped:false,
     nagSupported:true,migrationNotice:false,vehicle:'MODEL_Y_JUNIPER',
-    profile:'MODEL_Y_JUNIPER',apState:'STANDBY',uptime:3600,heap:120000,
+    // profile/topology 必须是数字 ID，页面用 PROFILES[Number(s.profile)] 索引，
+    // 传字符串或对象会导致 applyProfile 提前 return，所有开关保持 disabled
+    profile:2,topology:2,turn:1,canB:'CHASSIS',
+    advancedEapSupported:true,nagTorqueSupported:true,nagTsl9Supported:true,
+    apState:'STANDBY',uptime:3600,heap:120000,
     freeHeap:80000,temperature:42,rssi:-48,known:true,userDisabled:false,
     tempValid:1,tempLevel:0,chipTempCx10:425,healthModelVersion:2,level:0,rawLevel:0,
     reasonText:'正常',rawReasonText:'正常',message:'模拟数据 · 离线页面',error:'',value:0,count:0,
@@ -356,7 +405,8 @@ const WEB_API_SHIM = `<script>
   d.wifi={ok:true,ssid:d.ssid,ip:d.ip,connected:true,connecting:false,enabled:true,
     rssi:-48,passwordIsDefault:false,scanState:'idle'};
   d.ota={ok:true,state:'idle',progress:0,version:VER,versionCurrent:VER,updating:false,busy:false};
-  d.profile={ok:true,status:'ready',selected:'default',configured:true,active:'default'};
+  // profile 保持数字 ID（页面用它索引 PROFILES）；额外的 profile 状态放顶层
+  d.profileInfo={ok:true,status:'ready',selected:'default',configured:true,active:'default'};
   d.can={ok:true,connected:true,state:'OK',known:true};
   d.can0=d.can1=d.can2={ok:true,known:true,connected:true,userDisabled:false,state:'OK',enabled:true};
   d.health={ok:true,healthModelVersion:2,tempValid:1,tempLevel:0,chipTempCx10:425,
@@ -390,6 +440,67 @@ const WEB_API_SHIM = `<script>
     can0TxEnabled:true,can1TxEnabled:true,can2TxEnabled:true});
   if(n==='features')return d;
 
+  /* ---- C6 固件新增接口 ---- */
+  if(n==='profile'){
+   // boot() 依赖 setupMode 必须是 boolean，并据此进入/跳过配置向导
+   Object.assign(d,{setupMode:false,nvsError:false,migrationNotice:false,
+     profile:integer(ST.profile.profile,2),topology:integer(ST.profile.topology,2),
+     turn:integer(ST.profile.turn,1),canB:ST.profile.canB||'CHASSIS',
+     nagSupported:true,nagTorqueSupported:true,nagTsl9Supported:true,
+     advancedEapSupported:true,preheatSupported:true,pedalMapSupported:true});
+   return d;
+  }
+  if(n==='lighting'){
+   var li=ST.lighting;
+   Object.assign(d,{ok:true,bodyTxSupported:true,stalkSupported:true,
+     highBeamTemplateReady:true,rearFogTemplateReady:true,
+     apForcedHighBeam:bool(li.apForcedHighBeam,false),
+     strobeGesture:bool(li.strobeGesture,false),strobeActive:bool(li.strobeActive,false),
+     hornFlash:bool(li.hornFlash,false),reverseRearFog:bool(li.reverseRearFog,false),
+     dynamicBrakeMode:integer(li.dynamicBrakeMode,0),pilotMode:integer(li.pilotMode,0),
+     running:false,hornActive:false,rearFogBurstActive:false,rearFogLampOn:false,
+     txOk:0,txFail:0});
+   return d;
+  }
+  if(n==='service'){
+   Object.assign(d,{ok:true,canEnter:!!ST.service.canEnter,
+     chinaRestore:bool(ST.service.chinaRestore,false),restoreTxOk:0,restoreTxFail:0});
+   return d;
+  }
+  if(n==='pedalmap'){
+   Object.assign(d,{ok:true,valid:true,overrideActive:false,stockRaw:10,targetRaw:10,
+     stockName:'REDUCED',targetName:'stock',originRaw:10,ageMs:20,blocked:0,
+     txOk:0,txFail:0,immediateTxOk:0,immediateTxFail:0,followTxOk:0,followTxFail:0});
+   return d;
+  }
+  if(n==='tlssnr'){
+   Object.assign(d,{ok:true,supported:true,enabled:!!stateOf(n).enabled,
+     banned:false,restored:false,txOk:0,txFail:0});
+   return d;
+  }
+  if(n==='capture'||n==='research'){
+   Object.assign(d,{ok:true,active:false,running:false,blocked:false,autoMode:false,
+     samples:0,bus:'',entries:[],frames:[]});
+   return d;
+  }
+  if(n==='seat'){
+   Object.assign(d,{ok:true,supported:true,autoEnabled:!!ST.seat.autoEnabled,
+     returnEnabled:!!ST.seat.returnEnabled,valid:true,active:false});
+   return d;
+  }
+  if(n==='lab'){
+   Object.assign(d,{ok:true,supported:true,enabled:!!ST.lab.enabled,
+     alcMode:2,toggle293:!!ST.lab.toggle293,bus:0});
+   return d;
+  }
+  if(n==='hprofile'){
+   Object.assign(d,{ok:true,peakMinNm:1.8,peakMaxNm:2.6,waitMinMs:500,waitMaxMs:1500,
+     refractoryMinMs:500,refractoryMaxMs:1500,carrierMinNm:0.1,carrierMaxNm:0.6,
+     hoPolicy:1,ho1ThresholdNm:1,ho2ThresholdNm:2,visualRescueEnabled:false,
+     visualRescueDelayMs:500,modeHStopBehavior:integer(ST.hprofile.modeHStopBehavior,0)});
+   return d;
+  }
+
   if(n==='fsd'){
    var fsd=ST.fsd;
    Object.assign(d,{enabled:!!fsd.enabled,values:integer(fsd.values,0),
@@ -409,7 +520,17 @@ const WEB_API_SHIM = `<script>
     tsl9RightPeriodicEnabled:false,tsl9RightPeriodicIntervalSeconds:30,
     torque:1.25,apActive:true,canAState:1,handsOnState:0,
     stoppedGate:false,stopCarrierActive:false,tsl9TxOk:32,tsl9TxFail:0});
-  if(n==='nag')return d;
+  if(n==='nag'){
+   // nagCfg（config / update / reset / mode 回显）用 torque 数组渲染扭矩表；
+   // 只有 /api/nag/stats 把 torque 当标量显示。区分错会导致 renderTorque 抛错、
+   // 点 NAG 开关时脚本崩溃、开关弹回。
+   if(raw.indexOf('/stats')<0){
+    Object.assign(d,{mode:integer(g.mode,0),targetId:568,apStateId:0x3F2,steeringId:0x3F3,
+      hoRatePct:50,burstMs:120,pauseMs:180,count:1,
+      torque:[{b2:0x08,b3:0xB6}],pauseAtZeroSpeed:!!g.pauseZero});
+   }
+   return d;
+  }
 
   var b=ST.blink;
   Object.assign(d,{enabled:!!b.enabled,txMode:integer(b.txMode,0),
@@ -424,6 +545,9 @@ const WEB_API_SHIM = `<script>
   var su=ST.summon;
   Object.assign(d,{tlssc:!!su.tlssc,tlsscHighwayGate:!!su.highwayGate,
     highwayGate:!!su.highwayGate,tlsscNoaBlock:!!su.noaBlock,noaBlock:!!su.noaBlock,
+    // C6 用这两个字段名同步开关；补上后 highway / noa-block 开关才不会弹回
+    tlsscHighwayGateEnabled:!!su.highwayGate,tlsscBlockInNoa:!!su.noaBlock,
+    summon:!!su.tlssc,canState:1,canStateName:'RUNNING',priorityStateName:'NORMAL',
     bluetoothEnabled:true,pairedCount:3,connectedCount:3});
   if(n==='summon')return d;
 
@@ -477,6 +601,9 @@ const WEB_API_SHIM = `<script>
     bit18Mode:integer(r.bit18Mode,0),apControlEnabled:!!r.apControlEnabled,
     apControlMode:integer(r.apControlMode,1),
     apControlDelaySeconds:integer(r.delaySeconds,4),
+    // C6 的 renderR79ApControl 直接读 mode / delaySeconds / hw3Supported
+    mode:integer(r.apControlMode,1),delaySeconds:integer(r.delaySeconds,4),
+    hw3Supported:true,bit47ModeName:'AUTO',stockBit47Valid:true,stockBit47:0,bit47Valid:true,
     allowManualDriving:r.allowManualDriving!==undefined?bool(r.allowManualDriving,true):true,
     mode1Reinject:r.mode1Reinject!==undefined?bool(r.mode1Reinject,false):false,
     txState:'ACTIVE',txReason:'AUTOPILOT',txOk:128,txFail:0,
@@ -499,6 +626,8 @@ const WEB_API_SHIM = `<script>
    if(n==='smartshift'){
     d.profileSupported=true;d.executionEnabled=!!u.enabled;
     d.config=Object.assign({},u);delete d.config.enabled;
+    // C6 的 renderSmartShift 直接读顶层 s[id]，没有顶层字段时开关会保持 disabled
+    for(var ck in u)if(!(ck in d))d[ck]=u[ck];
    }
    return d;
   }
