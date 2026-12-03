@@ -186,7 +186,9 @@ try{ const saved=localStorage.getItem('binViewerLang'); if(saved&&I18N[saved]) l
   ③ 关闭免责声明/首次配置遮罩，兜底导航与 checkbox 状态同步；
   ④ 只在载入初期填充占位文本，不覆盖用户操作后的渲染结果；
   ⑤ 兼容 C6 新固件：profile 数字 ID + 能力标志、blinkA/lighting/service-mode/
-     pedalmap/smartshift/tlssc-nr/capture 等新增接口与字段。                */
+     pedalmap/smartshift/tlssc-nr/capture 等新增接口与字段。
+  ⑥ 解压：gzip 流后紧跟固件数据时 DecompressionStream 会报 junk 并丢最后一批
+     数据，导致页面脚本截断、导航/开关全失效；二分定位精确边界后重新解压。 */
 const WEB_API_SHIM = `<script>
 (function(){
  /* ---------- 1. 状态化模拟数据 ----------
@@ -880,6 +882,41 @@ function buildPage(html){
 
 /* ============ 从 bin 扫描 gzip 块并解压出真实 WebUI 页面 ============ */
 function fail(key){ const e=new Error(key); e.i18nKey=key; throw e; }
+
+// 解压指定区间，返回已解压分片与错误（错误时最后一批数据可能丢失）
+async function inflateRange(data, off, len){
+  const blob=new Blob([data.subarray(off,Math.min(data.length,off+len))]);
+  const reader=blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
+  const parts=[]; let total=0, err=null;
+  try{ for(;;){ const r=await reader.read(); if(r.done) break; parts.push(r.value); total+=r.value.length; } }
+  catch(e){ err=e; }
+  return {parts,total,err};
+}
+// 只探测某区间能否“干净”结束：trailing junk 表示窗口超出 gzip 流，
+// 其余错误表示窗口不足。二分可精确定位 gzip 流结束位置。
+async function probeGzipEnd(data, off, len){
+  const reader=new Blob([data.subarray(off,off+len)]).stream()
+    .pipeThrough(new DecompressionStream('gzip')).getReader();
+  try{ for(;;){ const r=await reader.read(); if(r.done) return {ok:true}; } }
+  catch(e){ return {ok:false,tooLong:/junk|trailing/i.test(String(e.message||''))}; }
+}
+// C6 等固件的 gzip 流后面紧跟固件二进制，DecompressionStream 会抛
+// "Trailing junk" 并丢掉最后一批已解压数据 —— HTML 被截断在 <script> 中间，
+// 页面脚本整体语法错误，导航和开关全部失效。定位精确边界后重新解压即可。
+async function inflateGzip(data, off, maxLen){
+  const max=Math.min(data.length-off,maxLen);
+  let r=await inflateRange(data,off,max);
+  if(!r.err) return r;
+  let lo=1,hi=max,exact=-1;
+  while(lo<=hi){
+    const mid=(lo+hi)>>1;
+    const p=await probeGzipEnd(data,off,mid);
+    if(p.ok){exact=mid;break}
+    if(p.tooLong)hi=mid-1;else lo=mid+1;
+  }
+  if(exact>0&&exact!==max) r=await inflateRange(data,off,exact);
+  return r;
+}
 async function extractWebPage(data, onProgress){
   if(typeof DecompressionStream==='undefined') fail('eNoDecompress');
   const marks=[];
@@ -893,15 +930,12 @@ async function extractWebPage(data, onProgress){
     const i=marks[n];
     if(onProgress) onProgress(Math.round((n+1)/marks.length*90),'trying',{n:n+1,m:marks.length});
     try{
-      const blob=new Blob([data.subarray(i,Math.min(data.length,i+0x800000))]);
-      const reader=blob.stream().pipeThrough(new DecompressionStream('gzip')).getReader();
-      const parts=[]; let total=0;
-      try{ for(;;){ const r=await reader.read(); if(r.done) break; parts.push(r.value); total+=r.value.length; } }catch(e){}
-      if(total<5000) continue;
-      const out=new Uint8Array(total); let q=0; for(const p of parts){ out.set(p,q); q+=p.length; }
+      const r=await inflateGzip(data,i,0x800000);
+      if(r.total<5000) continue;
+      const out=new Uint8Array(r.total); let q=0; for(const p of r.parts){ out.set(p,q); q+=p.length; }
       let s; try{ s=new TextDecoder('utf-8',{fatal:true}).decode(out); }catch(e){ continue; }
       if(/^\s*<!DOCTYPE html/i.test(s)||/^\s*<html[\s>]/i.test(s)){
-        if(!best||out.length>best.size) best={html:s,offset:i,size:out.length,name:''};
+        if(!best||r.total>best.size) best={html:s,offset:i,size:r.total,name:''};
       }
     }catch(e){}
   }
